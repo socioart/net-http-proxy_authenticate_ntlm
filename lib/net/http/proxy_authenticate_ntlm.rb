@@ -1,18 +1,34 @@
 require "net/http/proxy_authenticate_ntlm/version"
 
+require "base64"
 require "net/http"
 require "net/https"
 require "net/ntlm"
 require "kconv"
+require "openssl"
+
+# NTLM で使う MD4 と DES は OpenSSL 3 では legacy プロバイダにしかない
+if defined?(OpenSSL::Provider) && !OpenSSL::Provider.provider_names.include?("legacy")
+  begin
+    OpenSSL::Provider.load("legacy")
+  rescue OpenSSL::Provider::ProviderError => e
+    warn "net-http-proxy_authenticate_ntlm: could not load OpenSSL legacy provider (#{e.message}). " \
+         "NTLM authentication requires MD4 and DES."
+  end
+end
 
 # monkey patching Net::NTLM
 class << Net::NTLM
+  # NTLM の DES は 8 バイトのブロックをそれぞれの鍵で独立に暗号化する (ECB)。
+  # 1 つの CBC の Cipher を使い回すと、OpenSSL 3 では再初期化しても IV がリセットされず
+  # 2 つ目以降の鍵の結果が前の結果と連鎖して誤った値になるため、鍵ごとに作り直す。
   def apply_des(plain, keys)
-    dec = OpenSSL::Cipher::DES.new
     keys.map {|k|
-      dec.encrypt
-      dec.key = k
-      dec.update(plain)
+      cipher = OpenSSL::Cipher.new("des-ecb")
+      cipher.encrypt
+      cipher.padding = 0
+      cipher.key = k
+      cipher.update(plain) + cipher.final
     }
   end
 end
@@ -125,7 +141,7 @@ module Net
 
       private
       def ntlm_auth?(res)
-        proxy_user && res.code.to_i == 407 && Array(res["Proxy-Authenticate"]).include?("NTLM")
+        proxy_user && res.code.to_i == 407 && Array(res.get_fields("Proxy-Authenticate")).any? {|v| v.match?(/\ANTLM\z/i) }
       end
 
       def ntlm_auth(req)
@@ -135,9 +151,9 @@ module Net
         req["Connection"] = "Keep-Alive"
         req["Proxy-Connection"] = "Keep-Alive"
         negotiate_response = transport_request(req)
-        authphrase = negotiate_response["Proxy-Authenticate"] or return res
+        challenge = ntlm_challenge(negotiate_response) or return
 
-        challenge_message = Net::NTLM::Message::Type2.parse(Base64.strict_decode64(authphrase.gsub(/^NTLM /, "")))
+        challenge_message = Net::NTLM::Message::Type2.parse(challenge)
         authenticate_message = challenge_message.response(parse_proxy_user(proxy_user).merge(password: proxy_pass))
 
         req["Proxy-Authorization"] = "NTLM #{Base64.strict_encode64(authenticate_message.serialize)}"
@@ -158,7 +174,7 @@ module Net
         plain_sock.write(buf)
         HTTPResponse.read_new(plain_sock).value
         # assuming nothing left in buffers after successful CONNECT response
-      rescue Net::HTTPServerException
+      rescue Net::HTTPClientException
         if ntlm_auth?($!.response)
           plain_sock.read($!.response["Content-Length"].to_i)
           connect_proxy_with_ntlm_auth(s, conn_address)
@@ -195,7 +211,8 @@ module Net
           end
         end
 
-        challenge_message = Net::NTLM::Message::Type2.parse(Base64.decode64(res["Proxy-Authenticate"].gsub(/^NTLM /, "")))
+        challenge = ntlm_challenge(res) or raise Net::HTTPClientException.new("NTLM challenge not found in proxy response", res)
+        challenge_message = Net::NTLM::Message::Type2.parse(challenge)
         authenticate_message = challenge_message.response(parse_proxy_user(proxy_user).merge(password: proxy_pass))
 
         plain_sock.write([
@@ -205,6 +222,12 @@ module Net
           "Proxy-Connection: Keep-Alive",
         ].join("\r\n") + "\r\n\r\n")
         HTTPResponse.read_new(plain_sock).value
+      end
+
+      # Returns decoded NTLM challenge (Type 2 message) from Proxy-Authenticate headers
+      def ntlm_challenge(res)
+        value = Array(res.get_fields("Proxy-Authenticate")).find {|v| v.match?(/\ANTLM \S/i) }
+        value && Base64.decode64(value.sub(/\ANTLM /i, ""))
       end
 
       # Returns {user: user, domain: domain}

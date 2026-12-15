@@ -1,6 +1,8 @@
 require "bundler/setup"
 require "net/http/proxy_authenticate_ntlm"
-require "byebug"
+require "debug"
+
+Dir[File.join(__dir__, "support", "*.rb")].each {|f| require f }
 
 RSpec.configure do |config|
   # Enable flags like --only-failures and --next-failure
